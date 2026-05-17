@@ -1,3 +1,11 @@
+import asyncio
+import sys
+if sys.version_info >= (3, 10):
+    try:
+        asyncio.get_event_loop()
+    except RuntimeError:
+        asyncio.set_event_loop(asyncio.new_event_loop())
+
 import logging
 from dataclasses import dataclass
 from typing import Optional
@@ -35,11 +43,11 @@ class PositionSnapshot:
     unrealized_pnl: float
 
     @property
-    def weight(self) -> Optional(float):
+    def weight(self) -> Optional[float]:
         "Fill in once total portfolio value is known"
         return None
 
-class IBKBroker:
+class IBKRBroker:
     """
         Thin wrapper around ib_insync that exposes only what the strategy agent needs:
             - connect / disconnect
@@ -56,15 +64,22 @@ class IBKBroker:
     def __init__(self, config: IBKRConfig = IBKRConfig()):
         self.config = config
         self.ib = IB()
-        self._contracts = dict[str, Stock] = {}
+        self._contracts: dict[str, Stock] = {}
 
     # Connect to IBK
 
     def connect(self) -> None:
 
-        if self.ib.is_connected():
+        if self.ib.isConnected():
             logger.info("Already connected to IBKR.")
             return
+
+        import asyncio, sys
+        if sys.version_info >= (3, 10):
+            try:
+                asyncio.get_event_loop()
+            except RuntimeError:
+                asyncio.set_event_loop(asyncio.new_event_loop())
 
         logger.info("Connecting to IBKR at %s:%s (clientId=%s)…",
                     self.config.host, self.config.port, self.config.client_id)
@@ -251,6 +266,99 @@ class IBKBroker:
                 continue
             self.ib.cancelOrder(trade.order)
             logger.info("Cancelled order %s for %s", trade.order.orderId, trade.contract.symbol)
+
+    # Helper methods
+
+    def buy_dollars(self, symbol: str, dollar_amount: float) -> dict:
+        # Buys dollar_amount of symbol
+        price = self.get_price(symbol)
+        quantity = int(dollar_amount // price)
+        if (quantity == 0):
+            logger.warning("buy_dollars: $%.2f is less than one share of %s at $%.2f", dollar_amount, symbol, price)
+            return {"status": "skipped_below_one_share"}
+        logger.info("buy_dollars: %s → $%.2f ÷ $%.4f = %d shares", symbol, dollar_amount, price, quantity)
+        return self.market_buy(symbol, quantity)
+
+    def sell_all(self, symbol: str) -> dict:
+        # Sell the entire position in symbol
+        positions = self.get_positions()
+        if (symbol not in positions):
+            logger.info("sell_all: no position in %s.", symbol)
+            return {"status": "no_position"}
+        shares = int(positions[symbol].shares)
+        return self.market_sell(symbol, shares)
+
+    def liquidate_to_ief(self) -> list[dict]:
+        """
+        Black swan response: sell all TQQQ and TMF, buy IEF with proceeds.
+        Called by strategy.py when a >20% intraday drop is detected.
+        """
+        logger.warning("⚠️  LIQUIDATING TO IEF — black swan filter triggered.")
+        results = []
+        for symbol in ["TQQQ", "TMF"]:
+            result = self.sell_all(symbol)
+            results.append(result)
+
+        # Give orders a moment to settle, then deploy cash into IEF
+        self.ib.sleep(2)
+        cash = self.get_cash()
+        if cash > 0:
+            results.append(self.buy_dollars("IEF", cash * 0.99))  # 1% buffer for settlement
+        return results
+
+    def restore_from_ief(self) -> list[dict]:
+        """
+        Recovery: sell all IEF, split proceeds 50/50 into TQQQ and TMF.
+        Called by strategy.py when TQQQ recovers above the exit price.
+        """
+        logger.info("✅  Restoring 50/50 TQQQ-TMF from IEF.")
+        results = []
+        results.append(self.sell_all("IEF"))
+
+        self.ib.sleep(2)
+        cash = self.get_cash()
+        half = (cash * 0.99) / 2  # 1% buffer; split evenly
+        results.append(self.buy_dollars("TQQQ", half))
+        results.append(self.buy_dollars("TMF", half))
+        return results
+
+
+if __name__ == "__main__":
+    import asyncio
+    import sys
+
+    # Python 3.10+ no longer creates an event loop automatically.
+    # ib_insync requires one to exist before anything is imported or called.
+    if sys.version_info >= (3, 10):
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+
+    util.startLoop()  # needed for Jupyter / interactive use; harmless in scripts
+
+    config = IBKRConfig(
+        host="127.0.0.1",
+        port=7497,  # paper trading port
+        client_id=1,
+        readonly=True,  # safe — no orders will be placed
+    )
+
+    with IBKRBroker(config) as broker:
+        print("\n=== Prices ===")
+        prices = broker.get_prices()
+        for sym, px in prices.items():
+            print(f"  {sym}: ${px:.2f}")
+
+        print("\n=== Portfolio Value ===")
+        print(f"  ${broker.get_portfolio_value():,.2f}")
+
+        print("\n=== Positions ===")
+        positions = broker.get_positions()
+        if positions:
+            for sym, pos in positions.items():
+                print(f"  {sym}: {pos.shares} shares @ ${pos.market_price:.2f} = ${pos.market_value:,.2f}")
+        else:
+            print("  No positions in strategy symbols.")
+
 
 
 
